@@ -6,6 +6,7 @@ import { RemoteTab } from './RemoteTab';
 import { SshTab } from './SshTab';
 import type { AuditEvent, Category, Credential, NetworkScanResult, NetworkScanSchedule, Resource, ResourceType, Tab } from './types';
 import { WebTab } from './WebTab';
+import { statusInfrastructureFailure, type ResourceStatusEntry, type StatusWarning } from './resourceStatus';
 
 const INBOX_WORKSPACE_ID = 'inbox';
 const APP_VERSION = import.meta.env.VITE_APP_VERSION || 'development';
@@ -65,7 +66,8 @@ export function App() {
   const [preferences, setPreferences] = useState<Record<string, unknown>>({});
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [launcherQuery, setLauncherQuery] = useState('');
-  const [resourceStatus, setResourceStatus] = useState<Record<string, { state: 'checking' | 'online' | 'offline'; message: string }>>({});
+  const [resourceStatus, setResourceStatus] = useState<Record<string, ResourceStatusEntry>>({});
+  const [statusWarning, setStatusWarning] = useState<StatusWarning | null>(null);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[] | null>(null);
   const [backupOpen, setBackupOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
@@ -185,19 +187,23 @@ export function App() {
     return () => { window.removeEventListener('beforeinstallprompt', ready); window.removeEventListener('appinstalled', installed); };
   }, []);
   useEffect(() => {
-    if (!resources.length) return;
+    if (!resources.length) { setStatusWarning(null); return; }
     let cancelled = false;
     const check = async () => {
       if (document.visibilityState === 'hidden') return;
+      let nextWarning: StatusWarning | null = null;
       setResourceStatus(current => Object.fromEntries(resources.map(resource => [resource.id, { state: 'checking', message: current[resource.id]?.message ?? 'Status wird geprüft …' }])));
       await Promise.all(resources.map(async resource => {
         try {
           const result = await api.testResource(resource.id);
           if (!cancelled) setResourceStatus(current => ({ ...current, [resource.id]: { state: result.ok ? 'online' : 'offline', message: result.message } }));
         } catch (reason) {
-          if (!cancelled) setResourceStatus(current => ({ ...current, [resource.id]: { state: 'offline', message: reason instanceof Error ? reason.message : 'Prüfung fehlgeschlagen.' } }));
+          const failure = statusInfrastructureFailure(reason, window.location.origin);
+          if (!nextWarning || failure.warning.priority > nextWarning.priority) nextWarning = failure.warning;
+          if (!cancelled) setResourceStatus(current => ({ ...current, [resource.id]: failure.status }));
         }
       }));
+      if (!cancelled) setStatusWarning(nextWarning);
     };
     void check();
     const interval = window.setInterval(() => void check(), 60_000);
@@ -559,6 +565,7 @@ export function App() {
       }}>
         <span>{typeIcon(tab.type)} {tab.title}</span><i onClick={event => { event.stopPropagation(); close(tab); }}><Icon name="close" size={16} /></i>
       </button>)}</nav>
+      {statusWarning && <div className="status-warning" role="alert"><strong>Status unbekannt</strong><span>{statusWarning.message}</span></div>}
       <div className="workspace">
         {active === 'dashboard' && <Dashboard resources={resources} favorites={favoriteResources} recent={recentResources} credentials={credentials} discoveries={newDiscoveries} status={resourceStatus} openTabs={tabs.length} onOpen={open} onReviewDiscoveries={() => { setScannerResults(newDiscoveries); setScannerOpen(true); }} />}
         {tabs.map(tab => {
@@ -600,7 +607,7 @@ function ResourcePreview({ resource, credential, x, y }: { resource: Resource; c
   return <aside className="resource-preview" role="tooltip" style={{ left: x, top: y }}><strong>{resource.name}</strong><dl><dt>Typ</dt><dd>{resource.type.toUpperCase()}</dd><dt>Ziel</dt><dd>{target}</dd>{resource.type !== 'web' || credential ? <><dt>Benutzer</dt><dd>{username}</dd></> : null}<dt>Tags</dt><dd>{resource.tags.length ? resource.tags.join(', ') : 'Keine'}</dd><dt>Beschreibung</dt><dd>{resource.notes.trim() || 'Keine Beschreibung'}</dd></dl></aside>;
 }
 
-function Dashboard({ resources, favorites, recent, credentials, discoveries, status, openTabs, onOpen, onReviewDiscoveries }: { resources: Resource[]; favorites: Resource[]; recent: Resource[]; credentials: Credential[]; discoveries: NetworkScanResult[]; status: Record<string, { state: 'checking' | 'online' | 'offline'; message: string }>; openTabs: number; onOpen: (resource: Resource) => void; onReviewDiscoveries: () => void }) {
+function Dashboard({ resources, favorites, recent, credentials, discoveries, status, openTabs, onOpen, onReviewDiscoveries }: { resources: Resource[]; favorites: Resource[]; recent: Resource[]; credentials: Credential[]; discoveries: NetworkScanResult[]; status: Record<string, ResourceStatusEntry>; openTabs: number; onOpen: (resource: Resource) => void; onReviewDiscoveries: () => void }) {
   const scrollArea = useRef<HTMLDivElement>(null);
   const scrollRail = useRef<HTMLDivElement>(null);
   const [scrollMetrics, setScrollMetrics] = useState({ top: 0, viewport: 1, content: 1, rail: 1 });
